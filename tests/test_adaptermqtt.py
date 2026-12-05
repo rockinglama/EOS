@@ -3,7 +3,15 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from akkudoktoreos.adapter.adapter import AdapterCommonSettings
-from akkudoktoreos.adapter.mqtt import MQTTAdapterCommonSettings, resolve_broker
+import json
+
+import numpy as np
+
+from akkudoktoreos.adapter.mqtt import (
+    MQTTAdapterCommonSettings,
+    MQTTPublisher,
+    resolve_broker,
+)
 
 
 def test_settings_default_disabled():
@@ -37,3 +45,80 @@ def test_resolve_none_raises(monkeypatch):
     monkeypatch.delenv("SUPERVISOR_TOKEN", raising=False)
     with pytest.raises(RuntimeError):
         resolve_broker(MQTTAdapterCommonSettings())
+
+
+def test_resolve_supervisor_port_null(monkeypatch):
+    monkeypatch.setenv("SUPERVISOR_TOKEN", "t")
+    resp = MagicMock()
+    resp.json.return_value = {"data": {"host": "h", "port": None}}
+    with patch("akkudoktoreos.adapter.mqtt.requests.get", return_value=resp):
+        assert resolve_broker(MQTTAdapterCommonSettings())["port"] == 1883
+
+
+@pytest.fixture
+def pub():
+    with patch("akkudoktoreos.adapter.mqtt.mqtt.Client") as client_cls:
+        publisher = MQTTPublisher(MQTTAdapterCommonSettings(host="broker"))
+        yield publisher, client_cls.return_value
+
+
+def _published(client):
+    return {c.args[0]: c for c in client.publish.call_args_list}
+
+
+def test_publish_sends_discovery_state_attributes(pub):
+    publisher, client = pub
+    publisher.publish_entity("sensor.eos_battery1", 42, {"a": 1})
+    calls = _published(client)
+    disc = calls["homeassistant/sensor/eos/eos_battery1/config"]
+    cfg = json.loads(disc.args[1])
+    assert cfg["unique_id"] == "eos_battery1"
+    assert cfg["default_entity_id"] == "sensor.eos_battery1"
+    assert "object_id" not in cfg
+    assert cfg["state_topic"] == "eos/eos_battery1/state"
+    assert cfg["json_attributes_topic"] == "eos/eos_battery1/attributes"
+    assert cfg["availability_topic"] == "eos/status"
+    assert cfg["device"]["identifiers"] == ["akkudoktor_eos"]
+    assert calls["eos/eos_battery1/state"].args[1] == "42"
+    attrs = json.loads(calls["eos/eos_battery1/attributes"].args[1])
+    assert attrs["a"] == 1 and "updated_at" in attrs
+    for c in client.publish.call_args_list:
+        assert c.kwargs["qos"] == 1 and c.kwargs["retain"] is True
+
+
+def test_discovery_once_per_connection(pub):
+    publisher, client = pub
+    publisher.publish_entity("sensor.eos_x", 1)
+    publisher.publish_entity("sensor.eos_x", 2)
+    n = lambda: sum("/config" in c.args[0] for c in client.publish.call_args_list)
+    assert n() == 1
+    client.on_connect(client, None, None, 0, None)
+    publisher.publish_entity("sensor.eos_x", 3)
+    assert n() == 2
+
+
+def test_lwt_and_online(pub):
+    publisher, client = pub
+    publisher.publish_entity("sensor.eos_x", 1)
+    client.will_set.assert_called_once_with("eos/status", "offline", qos=1, retain=True)
+    client.publish.assert_any_call("eos/status", "online", qos=1, retain=True)
+
+
+def test_state_types(pub):
+    publisher, client = pub
+    publisher.publish_entity("sensor.eos_a", np.float64(0.5))
+    publisher.publish_entity("sensor.eos_b", None)
+    calls = _published(client)
+    assert calls["eos/eos_a/state"].args[1] == "0.5"
+    assert calls["eos/eos_b/state"].args[1] == "unknown"
+
+
+def test_broker_error_does_not_raise(pub):
+    publisher, client = pub
+    client.connect.side_effect = OSError("down")
+    publisher.publish_entity("sensor.eos_x", 1)
+    client.publish.assert_not_called()
+    client.connect.side_effect = None
+    publisher.publish_entity("sensor.eos_x", 1)
+    assert client.connect.call_count == 2
+    client.publish.assert_called()
