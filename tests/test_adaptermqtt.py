@@ -145,3 +145,28 @@ def test_close_publishes_offline_before_disconnect(pub):
     assert names.index("publish") < names.index("disconnect") < names.index("loop_stop")
     client.publish.assert_called_once_with("eos/status", "offline", qos=1, retain=True)
     client.publish.return_value.wait_for_publish.assert_called_once_with(timeout=5)
+
+
+def test_set_entity_state_uses_mqtt_when_enabled(config_eos):
+    from akkudoktoreos.adapter.homeassistant import HomeAssistantAdapter
+
+    config_eos.adapter.mqtt.enabled = True
+    with patch("akkudoktoreos.adapter.homeassistant.get_mqtt_publisher") as gp, patch(
+        "akkudoktoreos.adapter.homeassistant.requests.post"
+    ) as post:
+        HomeAssistantAdapter().set_entity_state("sensor.eos_x", "1", {"a": 2})
+    gp.return_value.publish_entity.assert_called_once_with("sensor.eos_x", "1", {"a": 2})
+    post.assert_not_called()
+
+
+def test_set_entity_state_rest_when_disabled(config_eos):
+    from akkudoktoreos.adapter.homeassistant import HomeAssistantAdapter
+
+    config_eos.adapter.mqtt.enabled = False
+    resp = MagicMock(status_code=200)
+    with patch("akkudoktoreos.adapter.homeassistant.TOKEN", "t"), patch(
+        "akkudoktoreos.adapter.homeassistant.get_mqtt_publisher"
+    ) as gp, patch("akkudoktoreos.adapter.homeassistant.requests.post", return_value=resp) as post:
+        HomeAssistantAdapter().set_entity_state("sensor.eos_x", "1")
+    gp.assert_not_called()
+    assert post.call_args[0][0].endswith("/states/sensor.eos_x")

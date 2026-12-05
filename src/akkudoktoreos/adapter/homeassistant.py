@@ -9,6 +9,7 @@ from loguru import logger
 from pydantic import Field, PrivateAttr, computed_field, field_validator
 
 from akkudoktoreos.adapter.adapterabc import AdapterProvider
+from akkudoktoreos.adapter.mqtt import get_mqtt_publisher
 from akkudoktoreos.config.configabc import SettingsBaseModel
 from akkudoktoreos.core.coreabc import documentation_mode, get_adapter
 from akkudoktoreos.core.emplan import (
@@ -341,6 +342,11 @@ class HomeAssistantAdapter(AdapterProvider):
         Example:
             >>> set_entity_state("sensor.energy_optimizer_status", "running")
         """
+        if self.config.adapter.mqtt.enabled:
+            get_mqtt_publisher(self.config.adapter.mqtt).publish_entity(
+                entity_id, state_value, attributes
+            )
+            return
         if not TOKEN:
             raise RuntimeError("Missing SUPERVISOR_TOKEN environment variable.")
 
