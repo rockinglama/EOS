@@ -9,7 +9,7 @@ from loguru import logger
 from pydantic import Field, PrivateAttr, computed_field, field_validator
 
 from akkudoktoreos.adapter.adapterabc import AdapterProvider
-from akkudoktoreos.adapter.mqtt import get_mqtt_publisher
+from akkudoktoreos.adapter.mqtt import get_mqtt_publisher, stop_mqtt_publisher
 from akkudoktoreos.config.configabc import SettingsBaseModel
 from akkudoktoreos.core.coreabc import documentation_mode, get_adapter
 from akkudoktoreos.core.emplan import (
@@ -347,6 +347,7 @@ class HomeAssistantAdapter(AdapterProvider):
                 entity_id, state_value, attributes
             )
             return
+        stop_mqtt_publisher()
         if not TOKEN:
             raise RuntimeError("Missing SUPERVISOR_TOKEN environment variable.")
 

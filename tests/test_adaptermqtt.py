@@ -6,11 +6,13 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 import pytest
 
+from akkudoktoreos.adapter import mqtt as mqtt_module
 from akkudoktoreos.adapter.adapter import AdapterCommonSettings
 from akkudoktoreos.adapter.homeassistant import HomeAssistantAdapter
 from akkudoktoreos.adapter.mqtt import (
     MQTTAdapterCommonSettings,
     MQTTPublisher,
+    get_mqtt_publisher,
     resolve_broker,
 )
 
@@ -83,7 +85,7 @@ class TestMQTTPublisher:
         calls = self._published(client)
         disc = calls["homeassistant/sensor/eos/eos_battery1/config"]
         cfg = json.loads(disc.args[1])
-        assert cfg["unique_id"] == "eos_battery1"
+        assert cfg["unique_id"] == "akkudoktor_eos_eos_battery1"
         assert cfg["default_entity_id"] == "sensor.eos_battery1"
         assert "object_id" not in cfg
         assert cfg["state_topic"] == "eos/eos_battery1/state"
@@ -173,12 +175,28 @@ class TestMQTTPublisher:
             publisher.publish_entity("sensor.eos_x", 1)
             cls.assert_called_once()
 
-    def test_unreachable_broker_logs_warning(self, pub):
+    def test_unreachable_broker_logs_once_and_queues_nothing(self, pub):
         publisher, client = pub
         publisher.publish_entity("sensor.eos_x", 1)
         with patch("akkudoktoreos.adapter.mqtt.logger") as log:
             client.on_connect_fail(client, None)
+            client.on_connect_fail(client, None)  # paho retries in the background
         log.warning.assert_called_once()
+        client.publish.reset_mock()
+        publisher.publish_entity("sensor.eos_x", 2)  # offline: nothing queued
+        client.publish.assert_not_called()
+        client.on_connect(client, None, None, 0, None)  # broker back
+        publisher.publish_entity("sensor.eos_x", 3)
+        assert "homeassistant/sensor/eos/eos_x/config" in self._published(client)
+        assert self._published(client)["eos/eos_x/state"].args[1] == "3"
+
+    def test_stop_publishes_offline(self, pub):
+        publisher, client = pub
+        publisher.publish_entity("sensor.eos_x", 1)
+        publisher.stop()
+        client.publish.assert_called_with("eos/status", "offline", qos=1, retain=True)
+        client.disconnect.assert_called_once()
+        client.loop_stop.assert_called_once()
 
     def test_disconnect_failure_logs_warning(self, pub):
         publisher, client = pub
@@ -210,3 +228,43 @@ class TestHomeAssistantAdapterMQTT:
             HomeAssistantAdapter().set_entity_state("sensor.eos_x", "1")
         gp.assert_not_called()
         assert post.call_args[0][0].endswith("/states/sensor.eos_x")
+
+    def test_set_entity_state_disabled_closes_mqtt(self, config_eos):
+        config_eos.adapter.mqtt.enabled = False
+        with (
+            patch("akkudoktoreos.adapter.homeassistant.TOKEN", "t"),
+            patch("akkudoktoreos.adapter.homeassistant.stop_mqtt_publisher") as stop,
+            patch(
+                "akkudoktoreos.adapter.homeassistant.requests.post",
+                return_value=MagicMock(status_code=200),
+            ),
+        ):
+            HomeAssistantAdapter().set_entity_state("sensor.eos_x", "1")
+        stop.assert_called_once()
+
+
+class TestGetMQTTPublisher:
+    @pytest.fixture(autouse=True)
+    def reset_singleton(self, monkeypatch):
+        monkeypatch.setattr(mqtt_module, "_publisher", None)
+
+    def test_same_settings_reuse_publisher(self):
+        settings = MQTTAdapterCommonSettings(host="broker")
+        assert get_mqtt_publisher(settings) is get_mqtt_publisher(settings)
+
+    def test_equal_settings_from_new_instance_reuse_publisher(self):
+        # The config rebuilds its models on every change; equal values must not reconnect.
+        first = get_mqtt_publisher(MQTTAdapterCommonSettings(host="broker"))
+        assert get_mqtt_publisher(MQTTAdapterCommonSettings(host="broker")) is first
+
+    def test_changed_settings_reconnect(self):
+        settings = MQTTAdapterCommonSettings(host="broker")
+        with patch("akkudoktoreos.adapter.mqtt.mqtt.Client") as client_cls:
+            first = get_mqtt_publisher(settings)
+            first.publish_entity("sensor.eos_x", 1)
+            settings.host = "other"  # changed in place, as the config does
+            second = get_mqtt_publisher(settings)
+        assert second is not first
+        assert second.settings.host == "other"
+        client_cls.return_value.disconnect.assert_called_once()
+        client_cls.return_value.loop_stop.assert_called_once()

@@ -110,12 +110,24 @@ class MQTTPublisher:
     """Publishes entities to MQTT with Home Assistant discovery (QoS 1, retained)."""
 
     def __init__(self, settings: MQTTAdapterCommonSettings) -> None:
-        self.settings = settings
+        self.settings = settings.model_copy()  # snapshot: the config object changes in place
         self._client: Optional[mqtt.Client] = None
         self._announced: set[str] = set()
         self._status_topic = f"{settings.base_topic}/status"
         self._retry_after = 0.0
         self._refused = False  # set on paho's thread by a failed CONNACK
+        # Set on paho's thread when a connect attempt fails or the connection drops; cleared
+        # on connect. While offline nothing is queued: retained values are republished by
+        # the next run, so a backlog of outdated values is useless.
+        self._offline = False
+
+    def stop(self) -> None:
+        """Disconnect from the broker and stop the network thread."""
+        if self._client is not None:
+            self._pub(self._client, self._status_topic, "offline")  # no last will on disconnect
+            self._client.disconnect()
+            self._client.loop_stop()
+            self._client = None
 
     def _pub(self, client: mqtt.Client, topic: str, payload: str) -> Any:
         return client.publish(topic, payload, qos=1, retain=True)
@@ -129,6 +141,9 @@ class MQTTPublisher:
             self._refused = True  # publish_entity drops the client (loop_stop not allowed here)
             client.disconnect()
             return
+        if self._offline:
+            logger.info("MQTT broker connected again")
+        self._offline = False
         self._announced.clear()
         self._pub(client, self._status_topic, "online")
 
@@ -136,10 +151,15 @@ class MQTTPublisher:
         self, client: Any, userdata: Any, flags: Any, reason: Any, props: Any = None
     ) -> None:
         if getattr(reason, "is_failure", False):
-            logger.warning(f"MQTT disconnected: {reason}")
+            self._set_offline(f"MQTT disconnected: {reason}")
 
     def _on_connect_fail(self, client: Any, userdata: Any) -> None:
-        logger.warning("MQTT broker not reachable, retrying")
+        self._set_offline("MQTT broker not reachable, retrying in the background")
+
+    def _set_offline(self, message: str) -> None:
+        if not self._offline:  # log once per outage, not on every retry
+            logger.warning(message)
+        self._offline = True
 
     def _connect(self) -> None:
         broker = resolve_broker(self.settings)
@@ -185,13 +205,13 @@ class MQTTPublisher:
                     self._retry_after = time.monotonic() + 60
                     raise
             client = self._client
-            if client is None:  # always set by _connect; narrows the type for mypy
+            if client is None or self._offline:  # None only for mypy: set by _connect
                 return
             object_id = entity_id.removeprefix("sensor.")
             base = f"{self.settings.base_topic}/{object_id}"
             if object_id not in self._announced:
                 config = {
-                    "unique_id": object_id,
+                    "unique_id": f"akkudoktor_eos_{object_id}",
                     "default_entity_id": f"sensor.{object_id}",
                     "name": object_id,
                     "state_topic": f"{base}/state",
@@ -223,8 +243,8 @@ _publisher: Optional[MQTTPublisher] = None
 def get_mqtt_publisher(settings: MQTTAdapterCommonSettings) -> MQTTPublisher:
     """Return the module-wide MQTT publisher.
 
-    The publisher keeps the settings of its first call: changes to the broker or topic
-    settings take effect after a restart of EOS.
+    When the settings differ from those the publisher was built with (e.g. changed in
+    EOSdash), the old connection is closed and a new publisher is built.
 
     Args:
         settings: MQTT adapter settings.
@@ -233,6 +253,22 @@ def get_mqtt_publisher(settings: MQTTAdapterCommonSettings) -> MQTTPublisher:
         The shared publisher.
     """
     global _publisher
+    # model_dump: model equality also compares private attributes (e.g. a per-instance uuid)
+    if _publisher is not None and _publisher.settings.model_dump() != settings.model_dump():
+        logger.info("MQTT settings changed, reconnecting")
+        stop_mqtt_publisher()
     if _publisher is None:
         _publisher = MQTTPublisher(settings)
     return _publisher
+
+
+def stop_mqtt_publisher() -> None:
+    """Close the MQTT connection, if any (e.g. after MQTT was disabled)."""
+    global _publisher
+    if _publisher is None:
+        return
+    try:
+        _publisher.stop()
+    except Exception as ex:
+        logger.warning(f"MQTT disconnect failed: {ex}")
+    _publisher = None
