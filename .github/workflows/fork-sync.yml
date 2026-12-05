@@ -32,13 +32,16 @@ jobs:
           git fetch --quiet upstream main
 
           # Drop the generated version commit of the previous run.
+          dropped=0
           if [ "$(git log -1 --format=%s)" = "chore(fork): add-on version" ]; then
             git reset --hard --quiet HEAD~1
+            dropped=1
           fi
           git rebase upstream/main
 
           # Nothing new (upstream and fork commits unchanged)? Then no new add-on version.
-          if git diff --quiet origin/main HEAD -- . ':(exclude)config.yaml'; then
+          # A main without version commit on top (manual push) always gets one.
+          if [ "$dropped" = 1 ] && git diff --quiet origin/main HEAD -- . ':(exclude)config.yaml'; then
             echo "No changes."
             exit 0
           fi
