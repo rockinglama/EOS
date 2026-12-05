@@ -106,6 +106,19 @@ def _clean(value: Any) -> Any:
     return value
 
 
+# Discovery fields by EOS solution key suffix (see optimization.py): unit and state
+# class give Home Assistant history graphs and long-term statistics.
+_SUFFIX_FIELDS: dict[str, dict[str, Any]] = {
+    "_energy_wh": {
+        "unit_of_measurement": "Wh",
+        "state_class": "measurement",
+        "suggested_display_precision": 0,
+    },
+    "_amt": {"state_class": "measurement", "suggested_display_precision": 2},
+    "_factor": {"state_class": "measurement"},
+}
+
+
 class MQTTPublisher:
     """Publishes entities to MQTT with Home Assistant discovery (QoS 1, retained)."""
 
@@ -186,7 +199,8 @@ class MQTTPublisher:
 
         Args:
             entity_id: Home Assistant entity ID, e.g. ``sensor.eos_battery1``.
-            state: Entity state. ``None``, NaN and infinite values are sent as ``unknown``.
+            state: Entity state. ``None``, NaN and infinite values are sent as ``None``,
+                which Home Assistant shows as unknown.
             attributes: Entity attributes.
         """
         try:
@@ -213,7 +227,7 @@ class MQTTPublisher:
                 config = {
                     "unique_id": f"akkudoktor_eos_{object_id}",
                     "default_entity_id": f"sensor.{object_id}",
-                    "name": object_id,
+                    "name": object_id.removeprefix("eos_").replace("_", " "),
                     "state_topic": f"{base}/state",
                     "json_attributes_topic": f"{base}/attributes",
                     "device": {
@@ -222,6 +236,10 @@ class MQTTPublisher:
                         "manufacturer": "Akkudoktor",
                     },
                 }
+                if not isinstance(state, str):  # instruction entities have string states
+                    config.update(
+                        next((v for k, v in _SUFFIX_FIELDS.items() if object_id.endswith(k)), {})
+                    )
                 self._pub(
                     client,
                     f"{self.settings.discovery_prefix}/sensor/eos/{object_id}/config",
@@ -229,7 +247,7 @@ class MQTTPublisher:
                 )
                 self._announced.add(object_id)
             state = _clean(state)
-            self._pub(client, f"{base}/state", "unknown" if state is None else str(state))
+            self._pub(client, f"{base}/state", "None" if state is None else str(state))
             attrs = {k: _clean(v) for k, v in (attributes or {}).items()}
             attrs["updated_at"] = to_datetime(in_timezone="UTC", as_string=True)
             self._pub(client, f"{base}/attributes", json.dumps(attrs, default=str, allow_nan=False))

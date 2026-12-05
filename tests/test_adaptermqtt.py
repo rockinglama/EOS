@@ -92,11 +92,47 @@ class TestMQTTPublisher:
         assert cfg["json_attributes_topic"] == "eos/eos_battery1/attributes"
         assert "availability_topic" not in cfg
         assert cfg["device"]["identifiers"] == ["akkudoktor_eos"]
+        assert cfg["name"] == "battery1"
+        assert "state_class" not in cfg and "unit_of_measurement" not in cfg
         assert calls["eos/eos_battery1/state"].args[1] == "42"
         attrs = json.loads(calls["eos/eos_battery1/attributes"].args[1])
         assert attrs["a"] == 1 and "updated_at" in attrs
         for c in client.publish.call_args_list:
             assert c.kwargs["qos"] == 1 and c.kwargs["retain"] is True
+
+    @pytest.mark.parametrize(
+        "object_id, fields",
+        [
+            (
+                "eos_grid_feedin_energy_wh",
+                {
+                    "unit_of_measurement": "Wh",
+                    "state_class": "measurement",
+                    "suggested_display_precision": 0,
+                },
+            ),
+            ("eos_costs_amt", {"state_class": "measurement", "suggested_display_precision": 2}),
+            ("eos_battery1_soc_factor", {"state_class": "measurement"}),
+            ("eos_battery1_charge_op_mode", {}),
+            ("eos_elec_price_amt_kwh", {}),
+        ],
+    )
+    def test_discovery_fields_by_key_suffix(self, pub, object_id, fields):
+        publisher, client = pub
+        publisher.publish_entity(f"sensor.{object_id}", 1)
+        cfg = json.loads(self._published(client)[f"homeassistant/sensor/eos/{object_id}/config"].args[1])
+        assert {k: cfg.get(k) for k in fields} == fields
+        if not fields:
+            assert "state_class" not in cfg
+        assert cfg["name"] == object_id.removeprefix("eos_").replace("_", " ")
+
+    def test_string_state_gets_no_state_class(self, pub):
+        publisher, client = pub
+        publisher.publish_entity("sensor.eos_heater_factor", "self_consumption")
+        cfg = json.loads(
+            self._published(client)["homeassistant/sensor/eos/eos_heater_factor/config"].args[1]
+        )
+        assert "state_class" not in cfg
 
     def test_discovery_once_per_connection(self, pub):
         publisher, client = pub
@@ -120,7 +156,7 @@ class TestMQTTPublisher:
         publisher.publish_entity("sensor.eos_b", None)
         calls = self._published(client)
         assert calls["eos/eos_a/state"].args[1] == "0.5"
-        assert calls["eos/eos_b/state"].args[1] == "unknown"
+        assert calls["eos/eos_b/state"].args[1] == "None"
 
     def test_broker_error_does_not_raise_and_backs_off(self, pub):
         publisher, client = pub
@@ -150,7 +186,7 @@ class TestMQTTPublisher:
             "sensor.eos_a", float("nan"), {"f": np.float64(0.5), "n": float("nan")}
         )
         calls = self._published(client)
-        assert calls["eos/eos_a/state"].args[1] == "unknown"
+        assert calls["eos/eos_a/state"].args[1] == "None"
         attrs = json.loads(calls["eos/eos_a/attributes"].args[1])
         assert attrs["f"] == 0.5 and attrs["n"] is None and "updated_at" in attrs
 
