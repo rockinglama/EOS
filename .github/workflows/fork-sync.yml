@@ -1,0 +1,53 @@
+# Fork only: keeps rockinglama/EOS main = upstream main + the fork's own commits.
+# Daily: rebase the fork commits onto upstream/main, give the add-on a new version
+# (so Home Assistant offers the update) and force-push. A rebase conflict fails the
+# job, GitHub then sends a mail; resolve locally and push.
+name: Fork sync
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+concurrency: fork-sync
+
+jobs:
+  sync:
+    if: github.repository == 'rockinglama/EOS'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          # Fine-grained PAT (this repo: Contents + Workflows read/write). The default
+          # GITHUB_TOKEN may not push upstream commits that change workflow files.
+          token: ${{ secrets.FORK_SYNC_TOKEN }}
+
+      - name: Rebase onto upstream and bump add-on version
+        run: |
+          set -euo pipefail
+          git config user.name "fork-sync"
+          git config user.email "fork-sync@users.noreply.github.com"
+          git remote add upstream https://github.com/Akkudoktor-EOS/EOS.git
+          git fetch --quiet upstream main
+
+          # Drop the generated version commit of the previous run.
+          if [ "$(git log -1 --format=%s)" = "chore(fork): add-on version" ]; then
+            git reset --hard --quiet HEAD~1
+          fi
+          git rebase upstream/main
+
+          # Nothing new (upstream and fork commits unchanged)? Then no new add-on version.
+          if git diff --quiet origin/main HEAD -- . ':(exclude)config.yaml'; then
+            echo "No changes."
+            exit 0
+          fi
+
+          # Same shape as the upstream dev versions (base.devYYMMDDHHMM + 6 digits), but
+          # stamped with the sync time, so every sync is newer than the one before.
+          base=$(sed -nE 's/^version: "([0-9]+\.[0-9]+\.[0-9]+).*"/\1/p' config.yaml)
+          version="${base}.dev$(date -u +%y%m%d%H%M)000000"
+          sed -i -E "s/^version: \".*\"/version: \"${version}\"/" config.yaml
+          git commit --quiet -am "chore(fork): add-on version"
+          git push --force-with-lease origin HEAD:main
+          echo "Pushed ${version}"
