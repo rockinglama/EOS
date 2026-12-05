@@ -1,3 +1,5 @@
+"""Tests for the MQTT output of the Home Assistant adapter."""
+
 import json
 from unittest.mock import MagicMock, patch
 
@@ -5,6 +7,7 @@ import numpy as np
 import pytest
 
 from akkudoktoreos.adapter.adapter import AdapterCommonSettings
+from akkudoktoreos.adapter.homeassistant import HomeAssistantAdapter
 from akkudoktoreos.adapter.mqtt import (
     MQTTAdapterCommonSettings,
     MQTTPublisher,
@@ -12,194 +15,198 @@ from akkudoktoreos.adapter.mqtt import (
 )
 
 
-def test_settings_default_disabled():
-    assert AdapterCommonSettings().mqtt.enabled is False
+class TestMQTTAdapterCommonSettings:
+    def test_settings_default_disabled(self):
+        assert AdapterCommonSettings().mqtt.enabled is False
 
 
-def test_resolve_explicit_wins(monkeypatch):
-    monkeypatch.setenv("SUPERVISOR_TOKEN", "t")
-    with patch("akkudoktoreos.adapter.mqtt.requests.get") as get:
-        broker = resolve_broker(
-            MQTTAdapterCommonSettings(host="broker", username="u", password="p")
-        )
-    get.assert_not_called()
-    assert broker == {"host": "broker", "port": 1883, "username": "u", "password": "p"}
+class TestResolveBroker:
+    def test_resolve_explicit_wins(self, monkeypatch):
+        monkeypatch.setenv("SUPERVISOR_TOKEN", "t")
+        with patch("akkudoktoreos.adapter.mqtt.requests.get") as get:
+            broker = resolve_broker(
+                MQTTAdapterCommonSettings(host="broker", username="u", password="p")
+            )
+        get.assert_not_called()
+        assert broker == {"host": "broker", "port": 1883, "username": "u", "password": "p"}
+
+    def test_resolve_supervisor(self, monkeypatch):
+        monkeypatch.setenv("SUPERVISOR_TOKEN", "t")
+        resp = MagicMock()
+        resp.json.return_value = {
+            "data": {"host": "core-mosquitto", "port": 1883, "username": "addons", "password": "x"}
+        }
+        with patch("akkudoktoreos.adapter.mqtt.requests.get", return_value=resp) as get:
+            broker = resolve_broker(MQTTAdapterCommonSettings())
+        assert broker == {
+            "host": "core-mosquitto",
+            "port": 1883,
+            "username": "addons",
+            "password": "x",
+        }
+        args, kwargs = get.call_args
+        assert args[0] == "http://supervisor/services/mqtt"
+        assert kwargs["headers"]["Authorization"] == "Bearer t"
+        assert kwargs["timeout"] == 10
+
+    def test_resolve_none_raises(self, monkeypatch):
+        monkeypatch.delenv("SUPERVISOR_TOKEN", raising=False)
+        with pytest.raises(RuntimeError):
+            resolve_broker(MQTTAdapterCommonSettings())
+
+    def test_resolve_supervisor_port_null(self, monkeypatch):
+        monkeypatch.setenv("SUPERVISOR_TOKEN", "t")
+        resp = MagicMock()
+        resp.json.return_value = {"data": {"host": "h", "port": None}}
+        with patch("akkudoktoreos.adapter.mqtt.requests.get", return_value=resp):
+            assert resolve_broker(MQTTAdapterCommonSettings())["port"] == 1883
 
 
-def test_resolve_supervisor(monkeypatch):
-    monkeypatch.setenv("SUPERVISOR_TOKEN", "t")
-    resp = MagicMock()
-    resp.json.return_value = {
-        "data": {"host": "core-mosquitto", "port": 1883, "username": "addons", "password": "x"}
-    }
-    with patch("akkudoktoreos.adapter.mqtt.requests.get", return_value=resp) as get:
-        broker = resolve_broker(MQTTAdapterCommonSettings())
-    assert broker == {"host": "core-mosquitto", "port": 1883, "username": "addons", "password": "x"}
-    args, kwargs = get.call_args
-    assert args[0] == "http://supervisor/services/mqtt"
-    assert kwargs["headers"]["Authorization"] == "Bearer t"
-    assert kwargs["timeout"] == 10
+class TestMQTTPublisher:
+    @pytest.fixture
+    def pub(self):
+        with patch("akkudoktoreos.adapter.mqtt.mqtt.Client") as client_cls:
+            publisher = MQTTPublisher(MQTTAdapterCommonSettings(host="broker"))
+            yield publisher, client_cls.return_value
 
+    @staticmethod
+    def _published(client):
+        return {c.args[0]: c for c in client.publish.call_args_list}
 
-def test_resolve_none_raises(monkeypatch):
-    monkeypatch.delenv("SUPERVISOR_TOKEN", raising=False)
-    with pytest.raises(RuntimeError):
-        resolve_broker(MQTTAdapterCommonSettings())
+    @staticmethod
+    def _discovery_count(client):
+        return sum("/config" in c.args[0] for c in client.publish.call_args_list)
 
+    def test_publish_sends_discovery_state_attributes(self, pub):
+        publisher, client = pub
+        publisher.publish_entity("sensor.eos_battery1", 42, {"a": 1})
+        calls = self._published(client)
+        disc = calls["homeassistant/sensor/eos/eos_battery1/config"]
+        cfg = json.loads(disc.args[1])
+        assert cfg["unique_id"] == "eos_battery1"
+        assert cfg["default_entity_id"] == "sensor.eos_battery1"
+        assert "object_id" not in cfg
+        assert cfg["state_topic"] == "eos/eos_battery1/state"
+        assert cfg["json_attributes_topic"] == "eos/eos_battery1/attributes"
+        assert "availability_topic" not in cfg
+        assert cfg["device"]["identifiers"] == ["akkudoktor_eos"]
+        assert calls["eos/eos_battery1/state"].args[1] == "42"
+        attrs = json.loads(calls["eos/eos_battery1/attributes"].args[1])
+        assert attrs["a"] == 1 and "updated_at" in attrs
+        for c in client.publish.call_args_list:
+            assert c.kwargs["qos"] == 1 and c.kwargs["retain"] is True
 
-def test_resolve_supervisor_port_null(monkeypatch):
-    monkeypatch.setenv("SUPERVISOR_TOKEN", "t")
-    resp = MagicMock()
-    resp.json.return_value = {"data": {"host": "h", "port": None}}
-    with patch("akkudoktoreos.adapter.mqtt.requests.get", return_value=resp):
-        assert resolve_broker(MQTTAdapterCommonSettings())["port"] == 1883
-
-
-@pytest.fixture
-def pub():
-    with patch("akkudoktoreos.adapter.mqtt.mqtt.Client") as client_cls:
-        publisher = MQTTPublisher(MQTTAdapterCommonSettings(host="broker"))
-        yield publisher, client_cls.return_value
-
-
-def _published(client):
-    return {c.args[0]: c for c in client.publish.call_args_list}
-
-
-def test_publish_sends_discovery_state_attributes(pub):
-    publisher, client = pub
-    publisher.publish_entity("sensor.eos_battery1", 42, {"a": 1})
-    calls = _published(client)
-    disc = calls["homeassistant/sensor/eos/eos_battery1/config"]
-    cfg = json.loads(disc.args[1])
-    assert cfg["unique_id"] == "eos_battery1"
-    assert cfg["default_entity_id"] == "sensor.eos_battery1"
-    assert "object_id" not in cfg
-    assert cfg["state_topic"] == "eos/eos_battery1/state"
-    assert cfg["json_attributes_topic"] == "eos/eos_battery1/attributes"
-    assert "availability_topic" not in cfg
-    assert cfg["device"]["identifiers"] == ["akkudoktor_eos"]
-    assert calls["eos/eos_battery1/state"].args[1] == "42"
-    attrs = json.loads(calls["eos/eos_battery1/attributes"].args[1])
-    assert attrs["a"] == 1 and "updated_at" in attrs
-    for c in client.publish.call_args_list:
-        assert c.kwargs["qos"] == 1 and c.kwargs["retain"] is True
-
-
-def test_discovery_once_per_connection(pub):
-    publisher, client = pub
-    publisher.publish_entity("sensor.eos_x", 1)
-    publisher.publish_entity("sensor.eos_x", 2)
-    n = lambda: sum("/config" in c.args[0] for c in client.publish.call_args_list)
-    assert n() == 1
-    client.on_connect(client, None, None, 0, None)
-    publisher.publish_entity("sensor.eos_x", 3)
-    assert n() == 2
-
-
-def test_lwt_and_online(pub):
-    publisher, client = pub
-    publisher.publish_entity("sensor.eos_x", 1)
-    client.will_set.assert_called_once_with("eos/status", "offline", qos=1, retain=True)
-    client.on_connect(client, None, None, 0, None)
-    client.publish.assert_any_call("eos/status", "online", qos=1, retain=True)
-
-
-def test_state_types(pub):
-    publisher, client = pub
-    publisher.publish_entity("sensor.eos_a", np.float64(0.5))
-    publisher.publish_entity("sensor.eos_b", None)
-    calls = _published(client)
-    assert calls["eos/eos_a/state"].args[1] == "0.5"
-    assert calls["eos/eos_b/state"].args[1] == "unknown"
-
-
-def test_broker_error_does_not_raise_and_backs_off(pub):
-    publisher, client = pub
-    client.connect_async.side_effect = OSError("down")
-    publisher.publish_entity("sensor.eos_x", 1)
-    publisher.publish_entity("sensor.eos_y", 1)  # within back-off: no new attempt
-    assert client.connect_async.call_count == 1
-    client.publish.assert_not_called()
-    publisher._retry_after = 0  # back-off elapsed
-    client.connect_async.side_effect = None
-    publisher.publish_entity("sensor.eos_x", 1)
-    assert client.connect_async.call_count == 2
-    client.publish.assert_called()
-
-
-def test_resolve_failure_backs_off(pub):
-    publisher, client = pub
-    with patch("akkudoktoreos.adapter.mqtt.resolve_broker", side_effect=RuntimeError("x")) as rb:
+    def test_discovery_once_per_connection(self, pub):
+        publisher, client = pub
         publisher.publish_entity("sensor.eos_x", 1)
-        publisher.publish_entity("sensor.eos_y", 1)
-    assert rb.call_count == 1
+        publisher.publish_entity("sensor.eos_x", 2)
+        assert self._discovery_count(client) == 1
+        client.on_connect(client, None, None, 0, None)
+        publisher.publish_entity("sensor.eos_x", 3)
+        assert self._discovery_count(client) == 2
 
-
-def test_nan_and_numpy_serialization(pub):
-    publisher, client = pub
-    publisher.publish_entity(
-        "sensor.eos_a", float("nan"), {"f": np.float64(0.5), "n": float("nan")}
-    )
-    calls = _published(client)
-    assert calls["eos/eos_a/state"].args[1] == "unknown"
-    attrs = json.loads(calls["eos/eos_a/attributes"].args[1])
-    assert attrs["f"] == 0.5 and attrs["n"] is None and "updated_at" in attrs
-
-
-def test_refused_connect_no_online_and_reconnects(pub):
-    publisher, client = pub
-    publisher.publish_entity("sensor.eos_x", 1)
-    client.reset_mock()
-    reason = MagicMock(is_failure=True)
-    reason.__str__.return_value = "Not authorized"
-    with patch("akkudoktoreos.adapter.mqtt.logger") as log:
-        client.on_connect(client, None, None, reason, None)
-    log.error.assert_called_once()
-    assert "Not authorized" in log.error.call_args.args[0]
-    client.publish.assert_not_called()
-    client.disconnect.assert_called_once()
-    # within back-off: dropped, no new client
-    with patch("akkudoktoreos.adapter.mqtt.mqtt.Client") as cls:
+    def test_lwt_and_online(self, pub):
+        publisher, client = pub
         publisher.publish_entity("sensor.eos_x", 1)
-        cls.assert_not_called()
-        client.loop_stop.assert_called_once()
+        client.will_set.assert_called_once_with("eos/status", "offline", qos=1, retain=True)
+        client.on_connect(client, None, None, 0, None)
+        client.publish.assert_any_call("eos/status", "online", qos=1, retain=True)
+
+    def test_state_types(self, pub):
+        publisher, client = pub
+        publisher.publish_entity("sensor.eos_a", np.float64(0.5))
+        publisher.publish_entity("sensor.eos_b", None)
+        calls = self._published(client)
+        assert calls["eos/eos_a/state"].args[1] == "0.5"
+        assert calls["eos/eos_b/state"].args[1] == "unknown"
+
+    def test_broker_error_does_not_raise_and_backs_off(self, pub):
+        publisher, client = pub
+        client.connect_async.side_effect = OSError("down")
+        publisher.publish_entity("sensor.eos_x", 1)
+        publisher.publish_entity("sensor.eos_y", 1)  # within back-off: no new attempt
+        assert client.connect_async.call_count == 1
+        client.publish.assert_not_called()
         publisher._retry_after = 0  # back-off elapsed
+        client.connect_async.side_effect = None
         publisher.publish_entity("sensor.eos_x", 1)
-        cls.assert_called_once()
+        assert client.connect_async.call_count == 2
+        client.publish.assert_called()
+
+    def test_resolve_failure_backs_off(self, pub):
+        publisher, client = pub
+        with patch(
+            "akkudoktoreos.adapter.mqtt.resolve_broker", side_effect=RuntimeError("x")
+        ) as rb:
+            publisher.publish_entity("sensor.eos_x", 1)
+            publisher.publish_entity("sensor.eos_y", 1)
+        assert rb.call_count == 1
+
+    def test_nan_and_numpy_serialization(self, pub):
+        publisher, client = pub
+        publisher.publish_entity(
+            "sensor.eos_a", float("nan"), {"f": np.float64(0.5), "n": float("nan")}
+        )
+        calls = self._published(client)
+        assert calls["eos/eos_a/state"].args[1] == "unknown"
+        attrs = json.loads(calls["eos/eos_a/attributes"].args[1])
+        assert attrs["f"] == 0.5 and attrs["n"] is None and "updated_at" in attrs
+
+    def test_refused_connect_no_online_and_reconnects(self, pub):
+        publisher, client = pub
+        publisher.publish_entity("sensor.eos_x", 1)
+        client.reset_mock()
+        reason = MagicMock(is_failure=True)
+        reason.configure_mock(**{"__str__.return_value": "Not authorized"})
+        with patch("akkudoktoreos.adapter.mqtt.logger") as log:
+            client.on_connect(client, None, None, reason, None)
+        log.error.assert_called_once()
+        assert "Not authorized" in log.error.call_args.args[0]
+        client.publish.assert_not_called()
+        client.disconnect.assert_called_once()
+        # within back-off: dropped, no new client
+        with patch("akkudoktoreos.adapter.mqtt.mqtt.Client") as cls:
+            publisher.publish_entity("sensor.eos_x", 1)
+            cls.assert_not_called()
+            client.loop_stop.assert_called_once()
+            publisher._retry_after = 0  # back-off elapsed
+            publisher.publish_entity("sensor.eos_x", 1)
+            cls.assert_called_once()
+
+    def test_unreachable_broker_logs_warning(self, pub):
+        publisher, client = pub
+        publisher.publish_entity("sensor.eos_x", 1)
+        with patch("akkudoktoreos.adapter.mqtt.logger") as log:
+            client.on_connect_fail(client, None)
+        log.warning.assert_called_once()
+
+    def test_disconnect_failure_logs_warning(self, pub):
+        publisher, client = pub
+        publisher.publish_entity("sensor.eos_x", 1)
+        with patch("akkudoktoreos.adapter.mqtt.logger") as log:
+            client.on_disconnect(client, None, None, MagicMock(is_failure=True), None)
+        log.warning.assert_called_once()
 
 
-def test_disconnect_failure_logs_warning(pub):
-    publisher, client = pub
-    publisher.publish_entity("sensor.eos_x", 1)
-    with patch("akkudoktoreos.adapter.mqtt.logger") as log:
-        client.on_disconnect(client, None, None, MagicMock(is_failure=True), None)
-    log.warning.assert_called_once()
+class TestHomeAssistantAdapterMQTT:
+    def test_set_entity_state_uses_mqtt_when_enabled(self, config_eos):
+        config_eos.adapter.mqtt.enabled = True
+        with (
+            patch("akkudoktoreos.adapter.homeassistant.get_mqtt_publisher") as gp,
+            patch("akkudoktoreos.adapter.homeassistant.requests.post") as post,
+        ):
+            HomeAssistantAdapter().set_entity_state("sensor.eos_x", "1", {"a": 2})
+        gp.return_value.publish_entity.assert_called_once_with("sensor.eos_x", "1", {"a": 2})
+        post.assert_not_called()
 
-
-def test_set_entity_state_uses_mqtt_when_enabled(config_eos):
-    from akkudoktoreos.adapter.homeassistant import HomeAssistantAdapter
-
-    config_eos.adapter.mqtt.enabled = True
-    with (
-        patch("akkudoktoreos.adapter.homeassistant.get_mqtt_publisher") as gp,
-        patch("akkudoktoreos.adapter.homeassistant.requests.post") as post,
-    ):
-        HomeAssistantAdapter().set_entity_state("sensor.eos_x", "1", {"a": 2})
-    gp.return_value.publish_entity.assert_called_once_with("sensor.eos_x", "1", {"a": 2})
-    post.assert_not_called()
-
-
-def test_set_entity_state_rest_when_disabled(config_eos):
-    from akkudoktoreos.adapter.homeassistant import HomeAssistantAdapter
-
-    config_eos.adapter.mqtt.enabled = False
-    resp = MagicMock(status_code=200)
-    with (
-        patch("akkudoktoreos.adapter.homeassistant.TOKEN", "t"),
-        patch("akkudoktoreos.adapter.homeassistant.get_mqtt_publisher") as gp,
-        patch("akkudoktoreos.adapter.homeassistant.requests.post", return_value=resp) as post,
-    ):
-        HomeAssistantAdapter().set_entity_state("sensor.eos_x", "1")
-    gp.assert_not_called()
-    assert post.call_args[0][0].endswith("/states/sensor.eos_x")
+    def test_set_entity_state_rest_when_disabled(self, config_eos):
+        config_eos.adapter.mqtt.enabled = False
+        resp = MagicMock(status_code=200)
+        with (
+            patch("akkudoktoreos.adapter.homeassistant.TOKEN", "t"),
+            patch("akkudoktoreos.adapter.homeassistant.get_mqtt_publisher") as gp,
+            patch("akkudoktoreos.adapter.homeassistant.requests.post", return_value=resp) as post,
+        ):
+            HomeAssistantAdapter().set_entity_state("sensor.eos_x", "1")
+        gp.assert_not_called()
+        assert post.call_args[0][0].endswith("/states/sensor.eos_x")

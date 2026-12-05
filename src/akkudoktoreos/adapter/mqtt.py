@@ -31,6 +31,8 @@ class MQTTAdapterCommonSettings(SettingsBaseModel):
     )
     port: Optional[int] = Field(
         default=None,
+        ge=1,
+        le=65535,
         json_schema_extra={"description": "MQTT broker port (default 1883).", "examples": [1883]},
     )
     username: Optional[str] = Field(
@@ -54,8 +56,22 @@ class MQTTAdapterCommonSettings(SettingsBaseModel):
     )
 
 
-def resolve_broker(settings: MQTTAdapterCommonSettings) -> dict:
-    """Return broker connection data: explicit settings, else HA supervisor lookup."""
+def resolve_broker(settings: MQTTAdapterCommonSettings) -> dict[str, Any]:
+    """Resolve the MQTT broker connection data.
+
+    Explicitly configured settings win. Without a configured host, the broker of the
+    Home Assistant Supervisor MQTT service is used.
+
+    Args:
+        settings: MQTT adapter settings.
+
+    Returns:
+        Mapping with the keys ``host``, ``port``, ``username`` and ``password``.
+
+    Raises:
+        RuntimeError: No host is configured and ``SUPERVISOR_TOKEN`` is not set.
+        requests.RequestException: The Supervisor lookup failed.
+    """
     if settings.host:
         return {
             "host": settings.host,
@@ -122,6 +138,9 @@ class MQTTPublisher:
         if getattr(reason, "is_failure", False):
             logger.warning(f"MQTT disconnected: {reason}")
 
+    def _on_connect_fail(self, client: Any, userdata: Any) -> None:
+        logger.warning("MQTT broker not reachable, retrying")
+
     def _connect(self) -> None:
         broker = resolve_broker(self.settings)
         client = mqtt.Client(callback_api_version=mqtt.CallbackAPIVersion.VERSION2)
@@ -130,13 +149,26 @@ class MQTTPublisher:
         client.will_set(self._status_topic, "offline", qos=1, retain=True)
         client.on_connect = self._on_connect
         client.on_disconnect = self._on_disconnect
+        client.on_connect_fail = self._on_connect_fail
         # paho's thread connects/reconnects; QoS 1 publishes queue meanwhile (no blocking here)
         client.connect_async(broker["host"], broker["port"])
         client.loop_start()
         self._client = client
 
-    def publish_entity(self, entity_id: str, state: Any, attributes: Optional[dict] = None) -> None:
-        """Publish discovery (once per connection), state and attributes. Never raises."""
+    def publish_entity(
+        self, entity_id: str, state: Any, attributes: Optional[dict[str, Any]] = None
+    ) -> None:
+        """Publish an entity with Home Assistant discovery.
+
+        Sends the discovery configuration once per connection, then the state and the
+        attributes (plus ``updated_at``). Errors are logged and never raised, so an
+        unreachable broker does not stop the energy management run.
+
+        Args:
+            entity_id: Home Assistant entity ID, e.g. ``sensor.eos_battery1``.
+            state: Entity state. ``None``, NaN and infinite values are sent as ``unknown``.
+            attributes: Entity attributes.
+        """
         try:
             if self._refused:  # re-resolve broker: supervisor credentials may have changed
                 self._refused = False
@@ -189,7 +221,17 @@ _publisher: Optional[MQTTPublisher] = None
 
 
 def get_mqtt_publisher(settings: MQTTAdapterCommonSettings) -> MQTTPublisher:
-    """Return the module-wide publisher (keeps first settings until restart)."""
+    """Return the module-wide MQTT publisher.
+
+    The publisher keeps the settings of its first call: changes to the broker or topic
+    settings take effect after a restart of EOS.
+
+    Args:
+        settings: MQTT adapter settings.
+
+    Returns:
+        The shared publisher.
+    """
     global _publisher
     if _publisher is None:
         _publisher = MQTTPublisher(settings)
