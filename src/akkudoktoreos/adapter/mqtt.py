@@ -2,6 +2,7 @@
 
 import json
 import os
+import time
 from datetime import datetime, timezone
 from typing import Any, Optional
 
@@ -87,10 +88,11 @@ class MQTTPublisher:
         self._client: Optional[mqtt.Client] = None
         self._announced: set[str] = set()
         self._status_topic = f"{settings.base_topic}/status"
+        self._retry_after = 0.0
 
-    def _pub(self, topic: str, payload: str) -> None:
+    def _pub(self, topic: str, payload: str) -> Any:
         assert self._client is not None
-        self._client.publish(topic, payload, qos=1, retain=True)
+        return self._client.publish(topic, payload, qos=1, retain=True)
 
     def _on_connect(self, client: Any, userdata: Any, flags: Any, reason: Any, props: Any = None) -> None:
         self._announced.clear()
@@ -103,16 +105,23 @@ class MQTTPublisher:
             client.username_pw_set(broker["username"], broker["password"])
         client.will_set(self._status_topic, "offline", qos=1, retain=True)
         client.on_connect = self._on_connect
-        client.connect(broker["host"], broker["port"])
+        # paho's thread connects/reconnects; QoS 1 publishes queue meanwhile (no blocking here)
+        client.connect_async(broker["host"], broker["port"])
         client.loop_start()
         self._client = client
-        self._pub(self._status_topic, "online")
 
     def publish_entity(self, entity_id: str, state: Any, attributes: Optional[dict] = None) -> None:
         """Publish discovery (once per connection), state and attributes. Never raises."""
         try:
             if self._client is None:
-                self._connect()
+                if time.monotonic() < self._retry_after:
+                    return
+                try:
+                    self._connect()
+                except Exception:
+                    # ponytail: fixed 60 s back-off; bounds blocking resolve_broker to ~1 try/min
+                    self._retry_after = time.monotonic() + 60
+                    raise
             object_id = entity_id.removeprefix("sensor.")
             base = f"{self.settings.base_topic}/{object_id}"
             if object_id not in self._announced:
@@ -144,8 +153,12 @@ class MQTTPublisher:
 
     def close(self) -> None:
         if self._client is not None:
-            self._client.loop_stop()
+            try:  # clean disconnect discards the LWT, so announce offline ourselves
+                self._pub(self._status_topic, "offline").wait_for_publish(timeout=5)
+            except Exception as ex:
+                logger.error(f"MQTT offline publish failed: {ex}")
             self._client.disconnect()
+            self._client.loop_stop()
             self._client = None
 
 

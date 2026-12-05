@@ -101,6 +101,7 @@ def test_lwt_and_online(pub):
     publisher, client = pub
     publisher.publish_entity("sensor.eos_x", 1)
     client.will_set.assert_called_once_with("eos/status", "offline", qos=1, retain=True)
+    client.on_connect(client, None, None, 0, None)
     client.publish.assert_any_call("eos/status", "online", qos=1, retain=True)
 
 
@@ -113,12 +114,34 @@ def test_state_types(pub):
     assert calls["eos/eos_b/state"].args[1] == "unknown"
 
 
-def test_broker_error_does_not_raise(pub):
+def test_broker_error_does_not_raise_and_backs_off(pub):
     publisher, client = pub
-    client.connect.side_effect = OSError("down")
+    client.connect_async.side_effect = OSError("down")
     publisher.publish_entity("sensor.eos_x", 1)
+    publisher.publish_entity("sensor.eos_y", 1)  # within back-off: no new attempt
+    assert client.connect_async.call_count == 1
     client.publish.assert_not_called()
-    client.connect.side_effect = None
+    publisher._retry_after = 0  # back-off elapsed
+    client.connect_async.side_effect = None
     publisher.publish_entity("sensor.eos_x", 1)
-    assert client.connect.call_count == 2
+    assert client.connect_async.call_count == 2
     client.publish.assert_called()
+
+
+def test_resolve_failure_backs_off(pub):
+    publisher, client = pub
+    with patch("akkudoktoreos.adapter.mqtt.resolve_broker", side_effect=RuntimeError("x")) as rb:
+        publisher.publish_entity("sensor.eos_x", 1)
+        publisher.publish_entity("sensor.eos_y", 1)
+    assert rb.call_count == 1
+
+
+def test_close_publishes_offline_before_disconnect(pub):
+    publisher, client = pub
+    publisher.publish_entity("sensor.eos_x", 1)
+    client.reset_mock()
+    publisher.close()
+    names = [c[0] for c in client.method_calls]
+    assert names.index("publish") < names.index("disconnect") < names.index("loop_stop")
+    client.publish.assert_called_once_with("eos/status", "offline", qos=1, retain=True)
+    client.publish.return_value.wait_for_publish.assert_called_once_with(timeout=5)
