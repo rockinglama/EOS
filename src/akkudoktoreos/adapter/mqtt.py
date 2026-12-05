@@ -4,7 +4,6 @@ import json
 import math
 import os
 import time
-from datetime import datetime, timezone
 from typing import Any, Optional
 
 import paho.mqtt.client as mqtt
@@ -13,6 +12,7 @@ from loguru import logger
 from pydantic import Field
 
 from akkudoktoreos.config.configabc import SettingsBaseModel
+from akkudoktoreos.utils.datetimeutil import to_datetime
 
 
 class MQTTAdapterCommonSettings(SettingsBaseModel):
@@ -101,9 +101,8 @@ class MQTTPublisher:
         self._retry_after = 0.0
         self._refused = False  # set on paho's thread by a failed CONNACK
 
-    def _pub(self, topic: str, payload: str) -> Any:
-        assert self._client is not None
-        return self._client.publish(topic, payload, qos=1, retain=True)
+    def _pub(self, client: mqtt.Client, topic: str, payload: str) -> Any:
+        return client.publish(topic, payload, qos=1, retain=True)
 
     def _on_connect(
         self, client: Any, userdata: Any, flags: Any, reason: Any, props: Any = None
@@ -115,7 +114,7 @@ class MQTTPublisher:
             client.disconnect()
             return
         self._announced.clear()
-        self._pub(self._status_topic, "online")
+        self._pub(client, self._status_topic, "online")
 
     def _on_disconnect(
         self, client: Any, userdata: Any, flags: Any, reason: Any, props: Any = None
@@ -153,6 +152,9 @@ class MQTTPublisher:
                     # ponytail: fixed 60 s back-off; bounds blocking resolve_broker to ~1 try/min
                     self._retry_after = time.monotonic() + 60
                     raise
+            client = self._client
+            if client is None:  # always set by _connect; narrows the type for mypy
+                return
             object_id = entity_id.removeprefix("sensor.")
             base = f"{self.settings.base_topic}/{object_id}"
             if object_id not in self._announced:
@@ -169,15 +171,16 @@ class MQTTPublisher:
                     },
                 }
                 self._pub(
+                    client,
                     f"{self.settings.discovery_prefix}/sensor/eos/{object_id}/config",
                     json.dumps(config),
                 )
                 self._announced.add(object_id)
             state = _clean(state)
-            self._pub(f"{base}/state", "unknown" if state is None else str(state))
+            self._pub(client, f"{base}/state", "unknown" if state is None else str(state))
             attrs = {k: _clean(v) for k, v in (attributes or {}).items()}
-            attrs["updated_at"] = datetime.now(timezone.utc).isoformat()
-            self._pub(f"{base}/attributes", json.dumps(attrs, default=str, allow_nan=False))
+            attrs["updated_at"] = to_datetime(in_timezone="UTC", as_string=True)
+            self._pub(client, f"{base}/attributes", json.dumps(attrs, default=str, allow_nan=False))
         except Exception as ex:
             logger.error(f"MQTT publish of {entity_id} failed: {ex}")
 
