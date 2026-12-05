@@ -7,6 +7,7 @@ from akkudoktoreos.adapter.homeassistant import (
     HomeAssistantAdapter,
     HomeAssistantAdapterCommonSettings,
 )
+from akkudoktoreos.adapter.mqtt import MQTTAdapterCommonSettings
 from akkudoktoreos.adapter.nodered import NodeREDAdapter, NodeREDAdapterCommonSettings
 from akkudoktoreos.config.configabc import SettingsBaseModel
 
@@ -30,6 +31,11 @@ class AdapterCommonSettings(SettingsBaseModel):
     nodered: NodeREDAdapterCommonSettings = Field(
         default_factory=NodeREDAdapterCommonSettings,
         json_schema_extra={"description": "NodeRED adapter settings."},
+    )
+
+    mqtt: MQTTAdapterCommonSettings = Field(
+        default_factory=MQTTAdapterCommonSettings,
+        json_schema_extra={"description": "MQTT adapter settings."},
     )
 
     @computed_field  # type: ignore[prop-decorator]
