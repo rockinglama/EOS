@@ -1,6 +1,7 @@
 """MQTT adapter (Home Assistant discovery)."""
 
 import json
+import math
 import os
 import time
 from datetime import datetime, timezone
@@ -80,6 +81,15 @@ def resolve_broker(settings: MQTTAdapterCommonSettings) -> dict:
     }
 
 
+def _clean(value: Any) -> Any:
+    """Numpy scalar -> python; NaN/inf -> None (invalid JSON / meaningless state)."""
+    if hasattr(value, "item"):
+        value = value.item()
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    return value
+
+
 class MQTTPublisher:
     """Publishes entities to MQTT with Home Assistant discovery (QoS 1, retained)."""
 
@@ -89,14 +99,29 @@ class MQTTPublisher:
         self._announced: set[str] = set()
         self._status_topic = f"{settings.base_topic}/status"
         self._retry_after = 0.0
+        self._refused = False  # set on paho's thread by a failed CONNACK
 
     def _pub(self, topic: str, payload: str) -> Any:
         assert self._client is not None
         return self._client.publish(topic, payload, qos=1, retain=True)
 
-    def _on_connect(self, client: Any, userdata: Any, flags: Any, reason: Any, props: Any = None) -> None:
+    def _on_connect(
+        self, client: Any, userdata: Any, flags: Any, reason: Any, props: Any = None
+    ) -> None:
+        if getattr(reason, "is_failure", False):
+            logger.error(f"MQTT broker refused connection: {reason}")
+            self._retry_after = time.monotonic() + 60
+            self._refused = True  # publish_entity drops the client (loop_stop not allowed here)
+            client.disconnect()
+            return
         self._announced.clear()
         self._pub(self._status_topic, "online")
+
+    def _on_disconnect(
+        self, client: Any, userdata: Any, flags: Any, reason: Any, props: Any = None
+    ) -> None:
+        if getattr(reason, "is_failure", False):
+            logger.warning(f"MQTT disconnected: {reason}")
 
     def _connect(self) -> None:
         broker = resolve_broker(self.settings)
@@ -105,6 +130,7 @@ class MQTTPublisher:
             client.username_pw_set(broker["username"], broker["password"])
         client.will_set(self._status_topic, "offline", qos=1, retain=True)
         client.on_connect = self._on_connect
+        client.on_disconnect = self._on_disconnect
         # paho's thread connects/reconnects; QoS 1 publishes queue meanwhile (no blocking here)
         client.connect_async(broker["host"], broker["port"])
         client.loop_start()
@@ -113,6 +139,11 @@ class MQTTPublisher:
     def publish_entity(self, entity_id: str, state: Any, attributes: Optional[dict] = None) -> None:
         """Publish discovery (once per connection), state and attributes. Never raises."""
         try:
+            if self._refused:  # re-resolve broker: supervisor credentials may have changed
+                self._refused = False
+                if self._client is not None:
+                    self._client.loop_stop()
+                self._client = None
             if self._client is None:
                 if time.monotonic() < self._retry_after:
                     return
@@ -131,7 +162,6 @@ class MQTTPublisher:
                     "name": object_id,
                     "state_topic": f"{base}/state",
                     "json_attributes_topic": f"{base}/attributes",
-                    "availability_topic": self._status_topic,
                     "device": {
                         "identifiers": ["akkudoktor_eos"],
                         "name": "Akkudoktor EOS",
@@ -143,23 +173,13 @@ class MQTTPublisher:
                     json.dumps(config),
                 )
                 self._announced.add(object_id)
-            if hasattr(state, "item"):  # numpy scalar
-                state = state.item()
+            state = _clean(state)
             self._pub(f"{base}/state", "unknown" if state is None else str(state))
-            attrs = {**(attributes or {}), "updated_at": datetime.now(timezone.utc).isoformat()}
-            self._pub(f"{base}/attributes", json.dumps(attrs, default=str))
+            attrs = {k: _clean(v) for k, v in (attributes or {}).items()}
+            attrs["updated_at"] = datetime.now(timezone.utc).isoformat()
+            self._pub(f"{base}/attributes", json.dumps(attrs, default=str, allow_nan=False))
         except Exception as ex:
             logger.error(f"MQTT publish of {entity_id} failed: {ex}")
-
-    def close(self) -> None:
-        if self._client is not None:
-            try:  # clean disconnect discards the LWT, so announce offline ourselves
-                self._pub(self._status_topic, "offline").wait_for_publish(timeout=5)
-            except Exception as ex:
-                logger.error(f"MQTT offline publish failed: {ex}")
-            self._client.disconnect()
-            self._client.loop_stop()
-            self._client = None
 
 
 _publisher: Optional[MQTTPublisher] = None
