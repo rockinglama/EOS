@@ -1,7 +1,8 @@
 # Fork only: keeps rockinglama/EOS main = upstream main + the fork's own commits.
 # Daily: rebase the fork commits onto upstream/main, give the add-on a new version
-# (so Home Assistant offers the update) and force-push. A rebase conflict fails the
-# job, GitHub then sends a mail; resolve locally and push.
+# (so Home Assistant offers the update) and force-push. Conflicts in uv.lock,
+# CHANGELOG.md and openapi.json are resolved by .github/fork-sync-rebase.sh and shown
+# as warnings; a conflict in any other file fails the job (GitHub sends a mail).
 name: Fork sync
 
 on:
@@ -23,6 +24,13 @@ jobs:
           # GITHUB_TOKEN may not push upstream commits that change workflow files.
           token: ${{ secrets.FORK_SYNC_TOKEN }}
 
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+
+      - name: Install uv
+        run: python -m pip install uv==0.12.9
+
       - name: Rebase onto upstream and bump add-on version
         run: |
           set -euo pipefail
@@ -37,7 +45,9 @@ jobs:
             git reset --hard --quiet HEAD~1
             dropped=1
           fi
-          git rebase upstream/main
+          # Run a copy: the rebase removes the script from the work tree for a while.
+          cp .github/fork-sync-rebase.sh "$RUNNER_TEMP/"
+          bash "$RUNNER_TEMP/fork-sync-rebase.sh" upstream/main
 
           # Nothing new (upstream and fork commits unchanged)? Then no new add-on version.
           # A main without version commit on top (manual push) always gets one.
